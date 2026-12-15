@@ -12,7 +12,154 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestHomeSignInAndSignOut(t *testing.T) {
+	store, _ := testStore(t)
+	// Direct sign-in does not require registered callback sites or roles.
+	if _, err := store.db.Exec("DELETE FROM sites; DELETE FROM credential_roles"); err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewServer(store, strings.Repeat("k", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := service.Handler()
+	request := func(method string, form url.Values, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "/", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, cookie := range cookies {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	checkPage := func(w *httptest.ResponseRecorder, signedIn bool) {
+		t.Helper()
+		page := w.Body.String()
+		if w.Code != http.StatusOK || !strings.Contains(page, `action="/"`) {
+			t.Fatalf("home page = %d %s", w.Code, page)
+		}
+		if strings.Contains(page, `name="password"`) == signedIn || strings.Contains(page, ">Sign out</button>") != signedIn {
+			t.Fatalf("wrong home page for signedIn=%t: %s", signedIn, page)
+		}
+		_, after, _ := strings.Cut(page, "<style>")
+		style, _, _ := strings.Cut(after, "</style>")
+		digest := sha256.Sum256([]byte(style))
+		if !strings.Contains(w.Header().Get("Content-Security-Policy"), "style-src 'sha256-"+base64.StdEncoding.EncodeToString(digest[:])+"'") || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+			t.Fatal("missing page security headers")
+		}
+	}
+	page := request(http.MethodGet, nil)
+	checkPage(page, false)
+	csrf := findCookie(t, page.Result().Cookies(), "__Host-auth_csrf")
+	form := url.Values{"csrf": {csrf.Value}, "username": {"alice"}, "password": {"wrong"}}
+	if w := request(http.MethodPost, form); w.Code != http.StatusBadRequest {
+		t.Fatalf("sign-in without CSRF = %d", w.Code)
+	}
+	if w := request(http.MethodPost, form, csrf); w.Code != http.StatusUnauthorized {
+		t.Fatalf("incorrect password = %d", w.Code)
+	}
+	form.Set("password", "correct horse battery staple")
+	signedIn := request(http.MethodPost, form, csrf)
+	if signedIn.Code != http.StatusSeeOther || signedIn.Header().Get("Location") != "/" {
+		t.Fatalf("sign-in = %d %s", signedIn.Code, signedIn.Body.String())
+	}
+	sso := findCookie(t, signedIn.Result().Cookies(), "__Host-auth_sso")
+	if !sso.Secure || !sso.HttpOnly || sso.Path != "/" || sso.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("insecure session cookie: %+v", sso)
+	}
+	page = request(http.MethodGet, nil, sso)
+	checkPage(page, true)
+	if _, _, err := store.Session(sso.Value); err != nil {
+		t.Fatalf("GET revoked the session: %v", err)
+	}
+	csrf = findCookie(t, page.Result().Cookies(), "__Host-auth_csrf")
+	form = url.Values{"action": {"logout"}, "csrf": {csrf.Value}}
+	if w := request(http.MethodPost, form, sso); w.Code != http.StatusBadRequest {
+		t.Fatalf("sign-out without CSRF = %d", w.Code)
+	}
+	if _, _, err := store.Session(sso.Value); err != nil {
+		t.Fatalf("invalid POST revoked the session: %v", err)
+	}
+	signedOut := request(http.MethodPost, form, csrf, sso)
+	if signedOut.Code != http.StatusSeeOther || signedOut.Header().Get("Location") != "/" {
+		t.Fatalf("sign-out = %d %s", signedOut.Code, signedOut.Body.String())
+	}
+	if cookie := findCookie(t, signedOut.Result().Cookies(), "__Host-auth_sso"); cookie.MaxAge >= 0 {
+		t.Fatal("sign-out did not clear the cookie")
+	}
+	if _, _, err := store.Session(sso.Value); err == nil {
+		t.Fatal("sign-out retained the session")
+	}
+	checkPage(request(http.MethodGet, nil), false)
+	checkPage(request(http.MethodGet, nil, sso), false)
+	if w := request(http.MethodPost, url.Values{"action": {"unknown"}}); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown action = %d", w.Code)
+	}
+}
+
+func TestHomeSessionStatesAndFailures(t *testing.T) {
+	store, id := testStore(t)
+	service, err := NewServer(store, strings.Repeat("k", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := store.CreateSession(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec("UPDATE sessions SET expires_at=? WHERE token=?", time.Now().Add(-time.Minute).Unix(), token); err != nil {
+		t.Fatal(err)
+	}
+	handler := service.Handler()
+	for _, value := range []string{"", "unknown-session", token} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.AddCookie(&http.Cookie{Name: "__Host-auth_sso", Value: value})
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `name="password"`) {
+			t.Fatalf("invalid session home = %d %s", w.Code, w.Body.String())
+		}
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/unknown", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown path = %d", w.Code)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.AddCookie(&http.Cookie{Name: "__Host-auth_sso", Value: "session"})
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable store = %d", w.Code)
+	}
+}
+
+func TestHomeSignInRateLimit(t *testing.T) {
+	store, _ := testStore(t)
+	service, err := NewServer(store, strings.Repeat("k", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	service.limiter.counts[clientIP(r)] = rateEntry{count: 10, reset: time.Now().Add(time.Minute)}
+	form := url.Values{"csrf": {"token"}, "username": {"alice"}, "password": {"correct horse battery staple"}}
+	r = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(&http.Cookie{Name: "__Host-auth_csrf", Value: "token"})
+	w := httptest.NewRecorder()
+	service.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate-limited sign-in = %d", w.Code)
+	}
+}
 
 func TestBrowserSignInSSOCodeExchangeAndTrustedBoundary(t *testing.T) {
 	store, _ := testStore(t)

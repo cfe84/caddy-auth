@@ -45,6 +45,8 @@ func NewServer(store *Store, instanceKey string) (*Server, error) {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.home)
+	mux.HandleFunc("POST /{$}", s.home)
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /login", s.login)
 	mux.HandleFunc("POST /login", s.login)
@@ -76,6 +78,35 @@ type loginRequest struct {
 	TTL       int64  `json:"ttl_seconds"`
 }
 
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+		if r.ParseForm() != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		switch r.Form.Get("action") {
+		case "":
+			s.login(w, r)
+		case "logout":
+			s.logout(w, r)
+		default:
+			http.Error(w, "invalid request", http.StatusBadRequest)
+		}
+		return
+	}
+	if cookie, err := r.Cookie("__Host-auth_sso"); err == nil {
+		if _, _, err = s.Store.Session(cookie.Value); err == nil {
+			s.logout(w, r)
+			return
+		} else if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, errSessionExpired) {
+			http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	s.login(w, r)
+}
+
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -86,21 +117,26 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	}
-	request, err := parseLogin(r)
-	if err != nil {
-		log.Printf("WARN invalid login attempt: reason=malformed_parameters")
-		http.Error(w, "invalid login request", http.StatusBadRequest)
-		return
-	}
-	reason, err := s.callbackRejectionReason(request)
-	if err != nil {
-		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if reason != "" {
-		log.Printf("WARN invalid login attempt: reason=%s", reason)
-		http.Error(w, "invalid login request", http.StatusBadRequest)
-		return
+	standalone := r.URL.Path == "/"
+	var request loginRequest
+	if !standalone {
+		var err error
+		request, err = parseLogin(r)
+		if err != nil {
+			log.Printf("WARN invalid login attempt: reason=malformed_parameters")
+			http.Error(w, "invalid login request", http.StatusBadRequest)
+			return
+		}
+		reason, err := s.callbackRejectionReason(request)
+		if err != nil {
+			http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if reason != "" {
+			log.Printf("WARN invalid login attempt: reason=%s", reason)
+			http.Error(w, "invalid login request", http.StatusBadRequest)
+			return
+		}
 	}
 	if r.Method == http.MethodPost {
 		if r.ParseForm() != nil || !validCSRF(r) {
@@ -127,6 +163,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.SetCookie(w, &http.Cookie{Name: "__Host-auth_sso", Value: token, Path: "/", Expires: expires, MaxAge: int(ssolifetime.Seconds()), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+		if standalone {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
 		s.finishLogin(w, r, request, token)
 		return
 	}
@@ -139,17 +179,29 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	csrf, err := randomToken(24)
+	csrf, err := preparePage(w)
 	if err != nil {
 		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "__Host-auth_csrf", Value: csrf, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 600})
 	encoded, _ := json.Marshal(request)
+	action := "/login"
+	if standalone {
+		action = "/"
+	}
+	fmt.Fprintf(w, loginPage, loginStyles, action, html.EscapeString(csrf), html.EscapeString(string(encoded)))
+}
+
+func preparePage(w http.ResponseWriter) (string, error) {
+	csrf, err := randomToken(24)
+	if err != nil {
+		return "", err
+	}
+	http.SetCookie(w, &http.Cookie{Name: "__Host-auth_csrf", Value: csrf, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 600})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	styleHash := sha256.Sum256([]byte(loginStyles))
 	w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; style-src 'sha256-"+base64.StdEncoding.EncodeToString(styleHash[:])+"'")
-	fmt.Fprintf(w, loginPage, loginStyles, html.EscapeString(csrf), html.EscapeString(string(encoded)))
+	return csrf, nil
 }
 
 func clientIP(r *http.Request) string {
@@ -315,7 +367,7 @@ func validCSRF(r *http.Request) bool {
 		return false
 	}
 	form := r.Form.Get("csrf")
-	return len(cookie.Value) == len(form) && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(form)) == 1
+	return form != "" && len(cookie.Value) == len(form) && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(form)) == 1
 }
 
 func (l *loginLimiter) allow(key string) bool {
@@ -343,13 +395,16 @@ func (l *loginLimiter) allow(key string) bool {
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		csrf, err := randomToken(24)
+		csrf, err := preparePage(w)
 		if err != nil {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "__Host-auth_csrf", Value: csrf, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 600})
-		fmt.Fprintf(w, `<form method="post" action="/logout"><input type="hidden" name="csrf" value="%s"><button>Sign out</button></form>`, html.EscapeString(csrf))
+		action := "/logout"
+		if r.URL.Path == "/" {
+			action = "/"
+		}
+		fmt.Fprintf(w, logoutPage, loginStyles, action, html.EscapeString(csrf))
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
@@ -364,6 +419,10 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.SetCookie(w, &http.Cookie{Name: "__Host-auth_sso", Value: "", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	if r.URL.Path == "/" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

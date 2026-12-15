@@ -88,7 +88,7 @@ xcaddy build --with github.com/cfe84/caddy-auth@<tag-or-commit>
 
 The authorization cookie is secure, HttpOnly, SameSite=Lax, host-only, and uses the `__Host-` prefix. Its name is derived from the exact HTTPS origin so two sites on different ports of one hostname do not overwrite each other's cookie. It is never sent upstream; flow cookies are also removed while unrelated application cookies and Authorization headers are preserved. A successful callback redirects to the original local path and query with the callback query removed. POST request bodies are not replayed after sign-in: clients should retry the original POST after the redirect.
 
-Sign out at `https://auth.example.com/logout` using the displayed CSRF-protected form. This revokes the central SSO session and all grants tied to it.
+Open `https://auth.example.com/` to sign in directly or, if already signed in, sign out. No protected-site callback is needed; signing in here lets you access protected sites using SSO. Sign-out returns you to the sign-in page and revokes the central SSO session and all grants tied to it. The CSRF-protected form at `https://auth.example.com/logout` is also available.
 
 ## Administration
 

@@ -27,12 +27,33 @@ const loginPage = `<!doctype html>
 <main>
 <h1>Sign in</h1>
 <p>Enter your credentials to continue.</p>
-<form method="post" action="/login">
+<form method="post" action="%s">
 <input type="hidden" name="csrf" value="%s">
 <input type="hidden" name="request" value="%s">
 <label>Username <input name="username" autocomplete="username" required></label>
 <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
 <button type="submit">Sign in</button>
+</form>
+</main>
+</body>
+</html>`
+
+const logoutPage = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign out</title>
+<style>%s</style>
+</head>
+<body>
+<main>
+<h1>You are signed in</h1>
+<p>Sign out to end your session on all protected sites.</p>
+<form method="post" action="%s">
+<input type="hidden" name="action" value="logout">
+<input type="hidden" name="csrf" value="%s">
+<button type="submit">Sign out</button>
 </form>
 </main>
 </body>
